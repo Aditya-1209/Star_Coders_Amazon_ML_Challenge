@@ -1,221 +1,350 @@
-# Star Coders - Amazon ML Challenge
+# Star Coders | Amazon ML Challenge 2026
 
-Match noisy business records from Source 2 and Source 3 to every Source 1 business.
-The pipeline produces both required TSVs and a verified submission ZIP, using only
-the challenge dataset. **You can run the included trained model immediately;
-retraining is optional.** No GPU is needed for this version.
+**Finding the same business across millions of noisy records.**
 
-Team: Adyanth Mallur, Aditya Patil, Akshay Gudur, and Advika Raj.
+We built a business entity-resolution system that connects a reference business to all its matching records in two independent sources. Records can disagree on spelling, script, legal suffixes, word order, and address format; some have no address at all. Our solution combines multilingual neural retrieval, text-similarity features, XGBoost models, graph evidence, and a cross-encoder before making the final matching decisions.
 
-## What is ready
+**Team:** Adyanth Mallur, Aditya Patil, Akshay Gudur, and Advika Raj.
 
-- A frozen CatBoost model and its configuration in `models/baseline_full_corpus/`.
-- A complete CPU workflow: ZIP extraction, search index, parallel predictions,
-  checkpoints, strict full-file validation, and submission packaging.
-- A filled methodology write-up in `Documentation_template.md`; final test counts
-  are inserted into the packaged copy automatically after validation succeeds.
-- Tests for retrieval, scoring, data splits, interrupted-run recovery, and outputs.
+| Outcome | Result | Evidence |
+| --- | --- | --- |
+| Documented final public leaderboard F0.5 | **0.984248** (98.42% expressed as a percentage) | [Final methodology and calibration results](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/final-submission/Documentation_template.md) |
+| R12 local fold-4 macro F0.5 | **0.990388** on 220,507 businesses | [Saved run metrics](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/reports/r12_run_logs/metrics.json) |
+| R12 local pair precision / recall | **99.87% / 97.39%** | Same saved run |
+| Competition placement | Approximately **top 600 on the public leaderboard**; eligible for the **top-1,000 code submission round** | Team-reported outcome; final private rank was not verified |
 
-The model scored **0.9255 macro F0.5 on 904 held-out training businesses** while
-searching all 10.32 million training targets. This is not a leaderboard score.
-Full test inference on the Mac was intentionally stopped to move to a desktop;
-there is no completed full-test submission in this repository. Raw data,
-indexes, local checkpoints, and generated outputs are not committed.
+F0.5 is the competition's matching score, **not classification accuracy**. The public leaderboard and local validation evaluate different data. The private leaderboard result is not established by the numbers above.
 
-## 1. Prepare the computer
+## Start here
 
-Recommended for the available desktop: **i9-13900K, 32 GB RAM, SSD, 12 workers**.
-This is a starting configuration, not a measured speedup guarantee. Have at least
-**20 GB of free SSD space** for data, indexes, checkpoints, outputs, and the ZIP.
-The Mac ran with 16 GB RAM and 8 workers; reduce workers if the computer starts
-swapping. GPU VRAM does not replace system RAM for the SQLite search index.
+This README describes the whole project. Experiment implementations and evidence are preserved across branches:
 
-Supported environment: **Python 3.12 on Linux, WSL2 Ubuntu, or macOS**. Native
-Windows Python is not supported because the runner uses POSIX file locks.
+| What you want | Where to go |
+| --- | --- |
+| Understand the dataset | [Full dataset inspection](reports/dataset_profile.md) |
+| Inspect the final approach and France cutoff | [Final methodology](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/final-submission/Documentation_template.md) and [decision code](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/final-submission/scripts/r14/final_decision.py) |
+| Reproduce the main neural experiment | [`r12` L4 guide](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/docs/README_r12.md) |
+| Inspect completed R12 logs, metrics, and submission provenance | [R12 run archive](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r12/reports/r12_run_logs) |
+| Run the earlier CPU baseline | [Baseline guide](code/business_entity_resolution/README.md) and quick start below |
+| Inspect follow-up experiments | [`r15`](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r15), [`r14`](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r14), and [`codex/r16-fast-ce-fusion`](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/codex/r16-fast-ce-fusion) |
 
-### Windows desktop: use WSL2
+The default `main` branch contains the earlier baseline and initial XGBoost work. **Later neural runners and final decision scripts live on the linked branches.** Use the appropriate checkout before running their commands. The included CatBoost checkpoint in `models/baseline_full_corpus/` is the CPU baseline, not the final neural model.
 
-In an Administrator PowerShell terminal, install Ubuntu if needed:
+## 1. The task
 
-```powershell
-wsl --install -d Ubuntu-24.04
+Source 1 is the deduplicated reference list. For every Source 1 business, predict zero, one, or multiple matching IDs from Sources 2 and 3. Two differently written records may describe the same business, while two nearly identical names may describe different businesses.
+
+For example, `Acme Pvt Ltd` and `ACME Private Limited` could be the same business, but the address and competing records are needed to distinguish two branches with the same name. This example illustrates the task; it is not a dataset record.
+
+| Input field | Meaning |
+| --- | --- |
+| `entity_id` | Record identifier, prefixed with `S1-`, `S2-`, or `S3-` |
+| `business_name` | Noisy name, potentially in another script |
+| `business_address` | Complete, partial, differently formatted, or missing address |
+| `country` | Country used to scope retrieval |
+
+The ground truth maps `source1_entity_id` to a comma-separated `matched_entity_ids` list. An empty list is a valid business with no matches. These businesses remain in evaluation and output generation.
+
+## 2. Dataset analysis: what shaped the model
+
+We scanned all six source files and the training ground truth. The [inspection report](reports/dataset_profile.md) contains the complete counts and methodology.
+
+| Split | Source 1 businesses | Source 2 records | Source 3 records | Countries |
+| --- | ---: | ---: | ---: | --- |
+| Train | 2,206,821 | 5,034,616 | 5,285,603 | India, US |
+| Test | 1,732,544 | 4,887,273 | 5,082,316 | France, India, US |
+
+Labels contain **7,638,365 true pairs**, averaging **3.461 matches per business**. There are **123,247 businesses with no matches**, or **5.58%** of training Source 1.
+
+| Finding | Evidence | Design decision |
+| --- | --- | --- |
+| Exhaustive comparison is infeasible | About **22.8 trillion train** and **17.3 trillion test** comparisons without filtering | Retrieve a small candidate set before expensive scoring |
+| Exact name matching misses most true pairs | **4.86%** raw name equality; **21.75%** after normalization, in the sampled true pairs | Combine normalization, fuzzy matching, and multilingual embeddings |
+| Whole-address equality is unreliable | **2.34%** raw address equality; **8.45%** normalized equality, in the same sample | Compare address components, tokens, and numbers |
+| Missing fields are asymmetric | No blank Source 1 addresses; **344,883 training target addresses** and **265,506 test target addresses** were blank | Model missingness explicitly; drop target addresses during CE augmentation |
+| Test includes an unseen country | **259,452 French Source 1 businesses**, about **15% of test**, with no French training labels | Preserve France at inference and report country-transfer uncertainty |
+| Similar names create competing claims | Several businesses can look plausible for a target | Add competition features and exclusive target ownership |
+
+The equality percentages describe a **2,000-business reservoir sample, seed 42, containing 6,971 true pairs**, not the full dataset. Blank-field counts come from full scans.
+
+## 3. Preprocessing
+
+We retain raw name/address text for neural models and build separate normalized fields for lexical retrieval and tree features. This preserves the original script for the multilingual encoder.
+
+1. **Read TSVs explicitly as tab-separated strings.** Preserve identifiers, numeric-looking address components, and missing fields rather than relying on automatic type inference.
+2. **Normalize names.** Transliterate the lexical view, lowercase, normalize punctuation and whitespace, repair common OCR substitutions such as `F0rt`, and standardize abbreviations.
+3. **Keep full and core names.** The full version retains legal forms; the core removes suffixes and filler tokens such as `Private`, `Limited`, `LLP`, or `SARL`.
+4. **Normalize addresses.** Canonicalize road types, directions, state names, and regional abbreviations; remove literal null markers and unnecessary leading zeros while retaining useful numeric evidence.
+5. **Learn a transliteration map from eligible training pairs.** Consistent token alignments improve comparisons of Indic names. Folds 3 and 4 are excluded from this supervised normalization step.
+6. **Cache records as Parquet.** Bounded windows and reusable caches avoid repeatedly parsing millions of strings. Stable indices identify records; Source 3 target indices follow Source 2. Independently prepared runs must align predictions by entity ID before combining them.
+
+Implementation: [normalization](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/code/business_entity_resolution/src/er_v2/normalize.py), [preparation](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/code/business_entity_resolution/src/er_v2/prepare.py), and [supervised transliteration](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/code/business_entity_resolution/src/er_v2/translit.py).
+
+## 4. How the model works
+
+```mermaid
+flowchart TD
+    A[Raw names, addresses and countries] --> B[Raw text plus normalized lexical fields]
+    B --> C[Country-scoped lexical and phonetic blocking]
+    B --> D[Fine-tuned multilingual E5 encoder]
+    D --> E[Neural neighbour search]
+    C --> F[Candidate union]
+    E --> F
+    F --> G[Stage 1: pair scoring and pruning]
+    E --> H[Keep top neural rescue candidates]
+    G --> I[Stage 2: record competition]
+    H --> I
+    I --> J[Stage 3: graph and sibling evidence]
+    J --> K[Cross-encoder scores]
+    J --> L[Final XGBoost fusion]
+    K --> L
+    L --> M[Thresholds and exclusive target assignment]
+    M --> N[Matching TSV, candidate TSV and validation]
 ```
 
-Restart if prompted, open **Ubuntu**, and create its Linux user. All remaining
-commands run in the Ubuntu terminal, not PowerShell. Ubuntu 24.04 supplies
-Python 3.12:
+### Retrieve plausible matches
 
-```bash
-sudo apt update
-sudo apt install -y git gh python3-venv python3-pip
+**Lexical blocking** uses country-scoped name tokens, adjacent token pairs, compact name prefixes, address words, numeric address keys, and phonetic variants. Rare shared keys rank candidates; overly frequent keys are capped to prevent unbounded joins on generic words.
+
+**Neural retrieval** uses a fine-tuned `intfloat/multilingual-e5-small` encoder with **384-dimensional embeddings**. Training pulls a business and a matching record together while separating a difficult non-match. The R12 L4 run used exhaustive tiled GPU neighbour search at the stored fp16 precision, returning **24 neighbours** within the country. Earlier desktop runs used a bounded FAISS shortlist followed by cosine reranking.
+
+Lexical and neural candidates are united. **Top-8 neural rescue candidates** survive initial tree pruning even if their first-stage score is low. This protects matches with unfamiliar spelling or missing addresses. A classifier cannot recover an absent pair unless another candidate-generation step adds it.
+
+### Score pairs with complementary evidence
+
+| Evidence | Examples |
+| --- | --- |
+| Name agreement | Edit similarity, token-sort/set similarity, Jaro-Winkler, directional token alignment, phonetic overlap, compact-name similarity |
+| Address agreement | Token overlap, house-number/postcode agreement or conflict, numeric overlap, field presence |
+| Neural similarity | Encoder cosine and candidate-relative ranks/gaps |
+| Competition | Other businesses claiming the target; same-name candidates distinguished by address |
+| Graph support | Two-hop support through already confident sibling matches |
+| Cross-encoder | A transformer reads both records together with explicit name/address boundaries |
+
+**Stage 1** scores individual pairs and reduces the workload. **Stage 2** adds competitive context: a pair that looks good alone may be weaker than another business's claim. **Stage 3** adds sibling support and can introduce graph candidates. The **cross-encoder** evaluates the remaining pairs jointly, beyond comparing independent embeddings.
+
+Final fusion averages **two XGBoost classifiers**, one pair-weighted and one business-balanced, combining lexical, neural, graph, and CE evidence. R12 selected this ensemble at weight **1.0** against its graph reference, with a cutoff of **0.7190439701**.
+
+### Turn scores into matching sets
+
+The output is a set of matches per business, not a single best candidate. We tune the cutoff for per-business F0.5 and assign each eligible target to its highest-scoring business. A business can keep multiple targets or none; a target belongs to at most one business.
+
+The final-submission branch adds a **France-only cutoff of 0.90**, retaining the approximately **0.719** cutoff for US/India. France has no labeled validation set: this setting was chosen using public leaderboard probes. It is public-feedback calibration, not independently validated French or private-leaderboard performance.
+
+## 5. What changed, and what actually helped
+
+The largest gains came from better evidence. Increasing a cap or adding a classifier did not automatically help. Adjacent versions often changed several things; their score differences are **not isolated causal ablations**.
+
+| Change | Reason | Observed outcome |
+| --- | --- | --- |
+| Transliteration, canonical names, phonetic keys | Recover spelling/script variants | Improved lexical coverage and became part of the later pipeline |
+| Neural retrieval and top-8 rescue | Lexical blocking omitted true matches | Final write-up records candidate-oracle improvement from about **0.979 to 0.9987**; public score rose from **0.954 at R8 to 0.975 at R10** |
+| R11 competition and look-alike features | Distinguish similar names using other claims and address evidence | R10/R11 stage-2 fold-4 **0.987001 -> 0.987234**; reported public **0.975 -> 0.977** |
+| Graph support and CE fusion | Improve decisions after retrieval coverage became strong | Within R12, stage 2 scored about **0.9879**, graph **0.988421**, and final fusion **0.990388** on fold 4 |
+| Keep all CE positives instead of the first four | The Source-2-first cap dropped Source 3 matches and valid variants | Restored **106,025 positive pairs** in the audited 250,000-business sample; a coverage correction, not a separately measured accuracy increment |
+| Target-only address dropout, 10% | Match naturally missing target addresses | Preserved Source 1 and the field separator; completed CE validation loss decreased across three epochs |
+| Exclude split-size-dependent count/IDF features from classifiers | Different file sizes made absolute frequencies a shortcut | An earlier run reported about **0.8 leaderboard percentage points lost** despite better holdout. These features remain excluded; retrieval can still use rarity weighting |
+| Keep neural `k=24`, rescue `k=8` | Avoid spending compute on a nearly saturated candidate set | Completed R12 oracle reached **0.999082 F0.5**; rejection of retrieved true matches became the larger bottleneck |
+| Raise encoder cap from 1M to 2M | Use L4 capacity | Cap was non-binding: the completed run had **832,483 triples**. Raising it did not create more eligible examples |
+| CE batch 64, length bucketing, bounded caches, OOM batch reduction | Increase throughput within GPU/RAM limits | Engineering improvements supporting the completed run; not separate accuracy gains |
+| France cutoff `0.719 -> 0.85 -> 0.90` | Reduce overconfident French look-alike matches | Final branch records public **0.983713 -> 0.984124 -> 0.984248**; no labeled France holdout or private gain was established |
+
+**Measured R12 training.** The CE sampled up to **250,000 businesses**, increased from the earlier 180,000 profile, producing **2,096,022 pairs per epoch**. Fold-9 validation loss decreased **0.054948 -> 0.043568 -> 0.042299** across three epochs. This is a training diagnostic, not entity-matching F0.5. The final pair/business fusion models used depths **8 / 7**, learning rate **0.04**, regularization **5 / 8**, and early stopping.
+
+**Experiments that retained R12.** R15 added cross-source donor and alternative-margin features; R16-fast added business-presence prediction; R15-rescue targeted missing-address pairs; R16 CE fusion used existing R14 CE-A, swapped-order CE-A, CE-B, and graph scores. The completed runs shared during development fell back to R12 because the proposals failed the improvement gate. A fallback's validation PASS means its file is valid, not that a new model improved. Their full logs and weights are not all committed; branch names alone do not establish results.
+
+Details: [R12 review and positive-coverage audit](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/reports/r12_accuracy_review.md), [completed logs](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r12/reports/r12_run_logs), and [final experiment summary](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/final-submission/Documentation_template.md).
+
+## 6. Evaluation and results
+
+For a business with `TP` correct matches, `FP` incorrect matches, and `FN` missed matches:
+
+```text
+F0.5 = 1.25 * TP / (1.25 * TP + FP + 0.25 * FN)
 ```
 
-Keep the clone, extracted dataset, and SQLite index inside the Linux filesystem
-(for example `~/projects`), rather than working directly under `/mnt/c`.
-If WSL reports substantially less than 16 GB usable memory, configure its memory
-limit before starting; a 32 GB Windows host should leave several GB for Windows.
-Keep the Windows host awake while the job runs. WSL cannot continue through host sleep.
-Microsoft documents [WSL installation](https://learn.microsoft.com/en-us/windows/wsl/install)
-and [where to store files for performance](https://learn.microsoft.com/en-us/windows/wsl/filesystems).
+Compute the score per Source 1 business, then average. A correct empty prediction for a true singleton scores 1. False positives are penalized more than false negatives, so lowering a cutoff can hurt even when recall rises. Pair precision/recall are aggregate metrics; they are not the per-business macro score.
 
-### Linux or Mac
+| Version / evaluation | Local macro F0.5 | Public leaderboard F0.5 |
+| --- | ---: | ---: |
+| Early CPU CatBoost, 904-business holdout | 0.9255 | Not established for this checkpoint |
+| R10 stage 2 | 0.987001 | 0.975, team-reported |
+| R11 stage 2 | 0.987234 | 0.977, team-reported |
+| R12 graph reference | 0.988421 | No separate score in saved run |
+| R12 selected CE fusion | **0.990388** | **0.983713** in final write-up; initially reported as approximately 0.984 |
+| Final France-adjusted decisions | US/India decisions retained from R12 | **0.984248**, documented in final-submission write-up |
 
-Use Python 3.12 with SQLite FTS5 support. On Ubuntu 24.04 use the apt commands
-above. On macOS, install Python 3.12 and GitHub CLI first
-(for example `brew install python@3.12 gh`).
+The CPU baseline used a smaller holdout and a different pipeline. It is project history, not a controlled comparison with the later 220,507-business evaluation.
 
-## 2. Clone and set up
+| Completed R12 fold-4 measure | Result |
+| --- | ---: |
+| Businesses evaluated | 220,507 |
+| Macro F0.5 | 0.990387533 |
+| Pair precision | 0.998661580 |
+| Pair recall | 0.973913283 |
+| India macro F0.5 | 0.991566657 |
+| US macro F0.5 | 0.989603450 |
+| Candidate oracle macro F0.5 | 0.999081939 |
+| Candidate oracle pair recall | 0.997051727 |
 
-This is a **private repository**. Each teammate needs repository access and an
-authenticated GitHub account. Do not put a GitHub token into a command or a file.
-For first-time GitHub CLI setup, authenticate in the browser:
+The oracle assumes perfect decisions over retrieved candidates: it is a ceiling, not an achieved model score. Saved VM metrics have `amazon_score: null` because evaluation preceded submission; later public scores are recorded separately in the final write-up.
 
-```bash
-gh auth login --web --git-protocol https
-gh auth setup-git
+### Validation protocol and limits
+
+Business-level partitions keep each business's pairs together. Later folds use a hash of the fixed Source 1 row index. Independently normalized runs must align IDs and verify fold membership before score fusion.
+
+| Component | Training partitions | Selection / reporting |
+| --- | --- | --- |
+| Stage-1 XGBoost | Complementary 0/8 and 1/9 groups | Cross-fitted predictions for downstream training |
+| Neural bi-encoder | 0/1/8/9 | Excludes downstream training folds and 3/4 |
+| Cross-encoder | 0/1/8 | Early stopping on 9 |
+| Stage 2 | 2/5 | Fold 3 tuning |
+| Graph | 6/7 | Fold 3 tuning |
+| Final R12 CE fusion | 6/7 | 3A early stopping/proposal selection; 3B gate |
+| Local reporting | No fold-4 fitting | Fold 4 after freezing the choice |
+
+A new final layer must improve 3B macro F0.5 by at least **0.0005**, have a positive approximate one-sided 95% lower bound, and avoid a labeled-country regression greater than **0.002**. Otherwise it retains the completed reference predictions.
+
+Earlier layers used fold 3, and several experiments inspected fold 4. These are **not pristine, fully nested holdout estimates**. Public cutoff calibration cannot establish private generalization. We do not claim a verified private rank or 0.99 public score.
+
+## 7. Reproduction
+
+### Supply organizer data
+
+Raw challenge records are not included in Git. Obtain the permitted student-resource archive and arrange it as follows:
+
+```text
+student_resource/
+  dataset/
+    train/
+      train_source1.tsv
+      train_source2.tsv
+      train_source3.tsv
+      train_ground_truth.tsv
+    test/
+      test_source1.tsv
+      test_source2.tsv
+      test_source3.tsv
+  utils/
+    validate_submission.py
 ```
 
+### Earlier CPU baseline from main
+
+This path uses the included CatBoost model and SQLite FTS5; it does not reproduce the final neural submission.
+
 ```bash
-mkdir -p ~/projects
-cd ~/projects
 git clone https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge.git
 cd Star_Coders_Amazon_ML_Challenge
 bash scripts/setup.sh
-```
-
-Setup creates `.venv`, installs pinned dependencies, checks SQLite FTS5, and runs
-the tests. The tests use tiny synthetic records; they do not need the challenge
-ZIP and do not launch the full run. Commands below use `.venv/bin/python`, so
-shell activation is optional.
-
-## 3. Supply the dataset and run
-
-Copy the organizer's `amazon_ml_dataset.zip` into the repository root. It is
-ignored by Git. On WSL, you can copy it from Windows Downloads:
-
-```bash
-cp "/mnt/c/Users/YOUR_WINDOWS_USERNAME/Downloads/amazon_ml_dataset.zip" .
-```
-
-Run the entire workflow:
-
-```bash
-.venv/bin/python -u scripts/run_full_inference.py \
-  --archive amazon_ml_dataset.zip --workers 12
-```
-
-This command:
-
-1. Extracts the seven known dataset TSVs into `student_resource/dataset/`.
-2. Builds `artifacts/test_search.sqlite` from all test Source 2/3 records.
-3. Uses the included model to predict every test Source 1 business, including France.
-4. Saves small checkpoints and merges the two completed TSVs in input order.
-5. Checks every output row and every candidate ID against the raw test data.
-6. Builds and verifies `submissions/Star_Coders_submission.zip`.
-
-If you already extracted the dataset, skip ZIP extraction:
-
-```bash
 .venv/bin/python -u scripts/run_full_inference.py \
   --dataset /absolute/path/to/student_resource/dataset --workers 12
 ```
 
-For macOS, prefix the run command with `caffeinate -i` to prevent idle sleep.
-**Caffeinate does not prevent lid-close sleep on battery.** On any computer,
-avoid shutdown or system sleep while processing; turning off the screen is fine.
+Use Python 3.12 on Linux, macOS, or WSL2 for this POSIX-locking baseline. The [baseline guide](code/business_entity_resolution/README.md) covers retraining, checkpoints, validation, and packaging. `.venv/bin/python scripts/status.py` reports its progress.
 
-## Progress, stopping, and resuming
+### Main neural experiment on an NVIDIA GPU
 
-In another terminal at the repository root:
+Use a separate R12 checkout to preserve existing checkpoints:
 
 ```bash
-.venv/bin/python scripts/status.py
+git clone --branch r12 --single-branch \
+  https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge.git \
+  Star_Coders_r12
+cd Star_Coders_r12
 ```
 
-The command prints the pipeline stage, saved rows, throughput, and estimated
-remaining active processing time. The ETA excludes future sleep or shutdown.
-`artifacts/full_inference_status.json` records the overall stage;
-`output/inference_progress.json` records prediction progress.
-
-Press **Ctrl+C once** to stop. Allow the small set of queued chunks to finish.
-Completed checkpoints remain on disk. On the **same machine and paths**, resume:
+Follow the [R12 environment/run guide](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/docs/README_r12.md). Once its dependencies are installed, inspect the plan without starting training:
 
 ```bash
-.venv/bin/python -u scripts/run_full_inference.py --workers 12 --resume
+python scripts/run_r10.py \
+  --work work/r12 --output output/r12 \
+  --dataset /absolute/path/to/student_resource/dataset \
+  --validator /absolute/path/to/student_resource/utils/validate_submission.py \
+  --device cuda --threads 30 --ann gpu-exact --r11-features \
+  --encoder-pairs 2000000 --ce-train-businesses 250000 --plan
 ```
 
-If you used a custom `--dataset`, `--work`, `--output`, or `--submission`, supply
-the same options again. Keep the chunk size at its default of 128. Worker count
-can change. Never run two jobs against the same work/output directory.
+`run_r10.py` and `selected: r10` are inherited implementation names used inside R12; they do not mean that the archived run is a separate R10 submission.
 
-The manifest verifies inputs, model, code, and checkpoint hashes. Changing
-code/model/data invalidates resume. Checkpoints contain absolute-path
-fingerprints: **the desktop starts a fresh run; copying the Mac checkpoints is
-not a supported resume method**. The saved model is portable and included in Git.
+The completed run used **GCP g2-standard-32: 32 vCPUs, 128 GB RAM, NVIDIA L4 24 GB, Ubuntu 24.04, Python 3.12, and a 200 GB persistent disk**. Runtime was approximately **12.5 hours** through validation. The [run archive](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/reports/r12_run_logs/README.md) records dependencies and timings. The neural path downloads pretrained E5 weights; no external business records or lookup APIs are used.
 
-## Finished files and submission
+The VM launcher schedules shutdown one hour after its chosen job limit; inspect it before using a paid machine. Resume checks code, data, settings, dependency versions, and completed artifact fingerprints. Interrupted stages restart rather than resuming a partial neural epoch.
 
-Only overall stage **`complete`** means inference, validation, and packaging all
-succeeded. A partly populated output directory is not a finished submission.
+### Apply the final decision layer
+
+From a `final-submission` checkout with the compatible environment and **completed R12 scores/artifacts**, run:
+
+```bash
+export PYTHONPATH=code/business_entity_resolution/src
+python scripts/r14/final_decision.py \
+  --work /absolute/path/to/completed/work/r12 \
+  --france-threshold 0.90 --output output/final
+```
+
+The script applies the documented France-adjusted decisions without retraining. Neural weights, full caches, score exports, and all teammates' artifacts are not bundled on `main`. Training requires the organizer data and compute; applying this decision layer requires completed R12 artifacts. The archived original R12 submission predates the France cutoff adjustment.
+
+## 8. Outputs and verification
+
+| Output | Contents |
+| --- | --- |
+| `matching_results.tsv` | One row per test Source 1 business, with comma-separated selected Source 2/3 IDs or an empty list; this is scored |
+| `candidate_pairs.tsv` | Exact candidates passed to the final matcher, not all early blocking hits; every selected match must be included |
+| Run/selection/metrics metadata | Versions, parameters, partitions, frozen thresholds, results, and artifact identity |
+
+Validate generated files with organizer ID checks enabled:
+
+```bash
+python /absolute/path/to/student_resource/utils/validate_submission.py \
+  --matching output/final/matching_results.tsv \
+  --candidate output/final/candidate_pairs.tsv \
+  --test-dir /absolute/path/to/student_resource/dataset/test --check-ids
+```
+
+Also check match membership in candidates and exclusive target ownership. Validator PASS establishes structural correctness, not prediction quality. The original R12 output passed with **1,732,544 rows**, including **99,787 empty** and **1,632,757 nonempty** lists. Those counts refer to the original file, not the France-adjusted submission.
+
+On neural branches, run the regression suite with:
+
+```bash
+export PYTHONPATH=code/business_entity_resolution/src
+python -m unittest discover -s tests_v2
+```
+
+The R12 review includes an offline tiny-model pipeline test, fold isolation, missing-address augmentation, CE context consistency, and scoring-order/OOM retry checks. Synthetic tests verify behavior; GPU throughput and matching performance come from completed runs.
+
+## 9. Lessons and remaining challenges
+
+**Retrieval came first; decisions came next.** Neural retrieval rescued pairs omitted by lexical blocking. After candidate recall reached about 99.7%, rejecting retrieved true matches became the larger problem.
+
+**Missing addresses remain difficult.** The R10/R11 review found that 72.5% of retrieved-but-rejected true matches lacked target addresses. A later R12 fold-4 audit shared during development found about 82% (14,495 of 17,674). These describe different runs/partitions, not all records. Without an address, similar business names are harder to distinguish.
+
+**Context can help or shift.** Competitor ranks and sibling evidence improve decisions, but corpus counts, incomplete fold-specific competitor populations, or misaligned record indices can create misleading signals. The reported train/test adversarial AUCs around 0.65-0.69 indicate residual distinguishability, not proof that distribution shift disappeared.
+
+**Compute must add useful evidence.** A non-binding pair cap changes nothing; another model on the same evidence can produce negligible gains. The gate retained R12 when follow-up evidence was insufficient.
+
+**Country transfer remains unresolved.** France appears only at test time. Public probes improved the recorded public score, but there is no labeled French holdout or verified private result. Further work would examine address-aware multilingual disambiguation, hard negatives for generic names, joint target-record reasoning, and a fresh validation design.
+
+## Project layout
 
 ```text
-output/
-  matching_results.tsv       # upload this file to the leaderboard portal
-  candidate_pairs.tsv        # exact candidate set passed to the model
-  validation.json            # full checks and output hashes
-submissions/
-  Star_Coders_submission.zip
-  Star_Coders_submission.manifest.json
+code/business_entity_resolution/
+  src/er_baseline/       # Earlier SQLite retrieval and CatBoost solution
+  src/er_v2/             # Lexical/neural retrieval, trees, graph and CE modules*
+models/                 # Included historical baseline checkpoints
+reports/                # Dataset analysis and available experiment evidence
+docs/                   # Version-specific guides*
+scripts/                # Profiling, training, inference and validation runners*
+tests/                  # Baseline workflow tests
+tests_v2/               # Neural/cascade regression tests*
 ```
 
-The ZIP contains both TSVs, standalone source code, pinned dependencies, model
-weights, tests, exact reproduction instructions, and the completed methodology.
-It excludes raw data, the virtual environment, search indexes, and chunk files.
-Nothing is uploaded to the challenge portal automatically.
+`*` Contents vary by branch. Use the links above for the complete version you want to inspect; historical model files are not interchangeable between experiment families.
 
-## How the model works
+### Key references
 
-Country-aware SQLite FTS5 indexes retrieve up to 20 candidates from each of three
-channels: business name, address, and name character trigrams. Rare-term gates
-keep common-text queries tractable. The deduplicated union, at most 60 records,
-is scored with 31 fuzzy-text, address/number, missingness, and retrieval features.
-A depth-6 CatBoost model accepts scores at or above **0.605**.
-
-Training uses 4,198 sampled anchors, threshold tuning uses 898, and holdout uses
-904. Related anchors sharing positive targets stay in one split. Retrieval for
-this model searches all training targets, rather than the easier sampled target
-pool used in the first experiment.
-
-| Full-corpus holdout measure | Result |
-| --- | ---: |
-| Macro F0.5 | 0.9255 |
-| Pair precision | 97.17% |
-| Pair recall | 84.59% |
-| Candidate recall | 93.82% |
-| Singleton accuracy | 92.45% |
-
-Training labels contain US and India only. France is processed but has no labeled
-accuracy estimate. Alternate scripts, missing addresses, and ambiguous names
-remain limitations. See the methodology and `models/baseline_full_corpus/metrics.json`.
-
-## CPU versus GPU
-
-This version spends most of its time in SQLite search and CPU feature generation.
-The measured CatBoost fit took about 4.6 seconds, while full test search takes
-hours. Adding a 3060 or 5090 does not move those searches onto the GPU.
-Benchmark the 13900K with 8, 12, and 16 workers before assuming more workers help.
-An NVIDIA GPU becomes useful for a future neural-embedding retrieval pipeline,
-which is not implemented here.
-
-## Retraining and lower-level commands
-
-For optional retraining, metrics, and individual CLI stages, see
-[`code/business_entity_resolution/README.md`](code/business_entity_resolution/README.md).
-Use `PYTHONPATH=code/business_entity_resolution/src` when invoking
-`python -m er_baseline` from the root. The included frozen model is the simplest
-way to reproduce the current baseline without retraining.
-
-If a run fails, read the error in `artifacts/full_inference_status.json` and the
-terminal output. Preserve `output/parts` and its manifest. Fix the environment
-or restore unchanged input files, then resume. An interrupted index build is
-rebuilt on the next run; an existing completed index is checked before reuse.
+- [Dataset scan and sampled difficulty analysis](reports/dataset_profile.md)
+- [R10/R11 findings and R12 review](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/r12/reports/r12_accuracy_review.md)
+- [R12 logs, thresholds, and original submission hash](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r12/reports/r12_run_logs)
+- [Final methodology, score progression, and France probes](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/final-submission/Documentation_template.md)
+- [R14 follow-up experiments](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/tree/r14/scripts/r14)
+- [R16 pre-fusion experiment and input requirements](https://github.com/Aditya-1209/Star_Coders_Amazon_ML_Challenge/blob/codex/r16-fast-ce-fusion/docs/README_r16_fast_ce_fusion.md)
